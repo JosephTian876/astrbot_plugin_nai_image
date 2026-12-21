@@ -712,3 +712,57 @@ def test_character_blocks_also_expand_grimoire_macros():
     prompt_arg = plugin._generate_one.await_args.args[0]
     assert "{人物 [【法典:女仆装】, smile => expanded], {位置左} 人物}" in prompt_arg
     assert "{人物 [1boy => expanded], {位置右} 人物}" in prompt_arg
+
+
+def test_grimoire_tool_dynamically_mounts_filters_and_unmounts():
+    plugin = make_plugin((None, "unused"))
+    plugin.enable_llm_tool = True
+    plugin.enable_grimoire = False
+
+    # When grimoire is disabled, request filter strips NAI_Search_Grimoire but keeps NAI_Generate_Image.
+    original = ToolSet(
+        tools=[
+            FunctionTool(name="NAI_Generate_Image", description="", parameters={}),
+            FunctionTool(name="NAI_Search_Grimoire", description="", parameters={}),
+            FunctionTool(name="other_tool", description="", parameters={}),
+        ]
+    )
+    req = ProviderRequest(func_tool=original)
+    asyncio.run(plugin.filter_disabled_image_tools(FakeEvent(), req))
+    assert req.func_tool.names() == ["NAI_Generate_Image", "other_tool"]
+
+    # Dynamic mount/unmount via _sync_grimoire_llm_tool follows enable_grimoire & enable_llm_tool.
+    class _FakeToolManager:
+        def __init__(self) -> None:
+            self.tools: dict[str, SimpleNamespace] = {}
+
+        def add_func(self, *, name, func_args, desc, handler):
+            self.tools[name] = SimpleNamespace(
+                name=name, func_args=func_args, description=desc, handler=handler
+            )
+
+        def get_func(self, name):
+            return self.tools.get(name)
+
+        def remove_func(self, name):
+            self.tools.pop(name, None)
+
+    manager = _FakeToolManager()
+    plugin._sync_grimoire_llm_tool(manager)
+    assert "NAI_Search_Grimoire" not in manager.tools
+
+    plugin.enable_grimoire = True
+    plugin._sync_grimoire_llm_tool(manager)
+    assert "NAI_Search_Grimoire" in manager.tools
+    assert getattr(manager.tools["NAI_Search_Grimoire"], "handler_module_path") == type(plugin).__module__
+
+    # Enabled grimoire keeps NAI_Search_Grimoire in the request catalog unchanged.
+    req_enabled = ProviderRequest(func_tool=original)
+    asyncio.run(plugin.filter_disabled_image_tools(FakeEvent(), req_enabled))
+    assert req_enabled.func_tool is original
+
+    # Turning off enable_llm_tool unmounts NAI_Search_Grimoire cleanly.
+    plugin.enable_llm_tool = False
+    plugin._sync_grimoire_llm_tool(manager)
+    assert "NAI_Search_Grimoire" not in manager.tools
+

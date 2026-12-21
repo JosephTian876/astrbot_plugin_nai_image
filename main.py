@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import functools
 import hashlib
 import html
 import inspect
@@ -482,6 +483,20 @@ PROXY_PORT = 8765
 PLUGIN_NAME = "astrbot_plugin_nai_image"
 PAGE_API_PREFIX = f"/{PLUGIN_NAME}/test_panel"
 BOT_REPLY_MODES = {"仅图片", "简洁", "完整"}
+GRIMOIRE_TOOL_NAME = "NAI_Search_Grimoire"
+GRIMOIRE_TOOL_DESCRIPTION = (
+    "在内置 NovelAI 法典词库（19,663 条实测 Tag 组合，NAI4.5 与 NAI5 分卷）中检索画风、服饰、姿势、视角、特殊玩法等 Tag。\n\n"
+    "检索范围自动跟随当前生图模型：V5 会同时查 V5 与 V4.5 两卷（新底模兼容旧词条，同名优先 V5）；V4.5 只查 V4.5 卷。\n\n"
+    "需要特定画风、精致穿搭、复杂互动姿势时，可先调用本工具取现成的实测 Tag 组合；"
+    "也可以直接在 NAI_Generate_Image 的 prompt 里写【法典:词条名】，生图时会自动展开。"
+)
+GRIMOIRE_TOOL_ARGS = (
+    {
+        "type": "string",
+        "name": "query",
+        "description": "检索关键词（如：死库水、旗袍、自拍、丝袜、动画画风），支持空格分隔多个词。",
+    },
+)
 
 _active_plugin: Optional["NAIGenerateImagePlugin"] = None
 
@@ -3422,6 +3437,17 @@ class NAIGenerateImagePlugin(Star):
         logger.info(f"{LOG_TAG} [terminate] 阶段开始")
         if _active_plugin is self:
             _active_plugin = None
+        try:
+            manager = (
+                self.context.get_llm_tool_manager()
+                if getattr(self, "context", None)
+                else None
+            )
+            remove_func = getattr(manager, "remove_func", None)
+            if callable(remove_func):
+                remove_func(GRIMOIRE_TOOL_NAME)
+        except Exception as e:
+            logger.debug(f"{LOG_TAG} [terminate] 卸载法典工具异常: {e!r}")
         if self._upstream_billing_task is not None:
             self._upstream_billing_task.cancel()
             try:
@@ -5335,6 +5361,11 @@ class NAIGenerateImagePlugin(Star):
         if updates.keys() & {"default_outfit", "enable_outfit_cache"}:
             self.outfit_cache_text = self.outfit_cache_expires_at = None
         self._refresh_active_openai_attributes()
+        if (
+            updates.keys() & {"enable_grimoire", "call_mode", "openai_api_model", "model"}
+            and getattr(self, "context", None) is not None
+        ):
+            self._refresh_llm_tool_schema()
         if updates.keys() & {"enable_usage_stats", "enable_upstream_billing_sync",
                              "upstream_billing_sync_interval", "image_gen_key", "base_url", "call_mode"}:
             self._configure_billing_sync()
@@ -8044,16 +8075,54 @@ class NAIGenerateImagePlugin(Star):
             event: The current AstrBot event.
             request: The model request whose catalog may contain standalone tools.
         """
-        if getattr(self, "enable_llm_tool", False):
+        hidden: set[str] = set()
+        if not getattr(self, "enable_llm_tool", False):
+            hidden.update({"NAI_Generate_Image", GRIMOIRE_TOOL_NAME})
+        elif not self._grimoire_enabled():
+            hidden.add(GRIMOIRE_TOOL_NAME)
+        if not hidden:
             return
         tools = getattr(request, "func_tool", None)
         if isinstance(tools, ToolSet):
-            request.func_tool = ToolSet(tools=[
-                tool for tool in tools
-                if tool.name not in {"NAI_Generate_Image", "NAI_Search_Grimoire"}])
+            filtered = [tool for tool in tools if tool.name not in hidden]
+            if len(filtered) != len(tools):
+                request.func_tool = ToolSet(tools=filtered)
+
+    def _sync_grimoire_llm_tool(self, manager: Any) -> None:
+        """按内置法典词库开关动态挂载或卸载 NAI_Search_Grimoire。
+
+        未启用时不向 LLM 工具集注册该工具，避免在每轮对话中暴露不可用的死工具；
+        启用时正常挂载，并写入 handler_module_path 以便热重载与卸载清理。
+        """
+        if manager is None:
+            return
+        if self._grimoire_enabled() and getattr(self, "enable_llm_tool", True):
+            add_func = getattr(manager, "add_func", None)
+            if callable(add_func):
+                handler = functools.partial(type(self).NAI_Search_Grimoire, self)
+                add_func(
+                    name=GRIMOIRE_TOOL_NAME,
+                    func_args=[dict(arg) for arg in GRIMOIRE_TOOL_ARGS],
+                    desc=GRIMOIRE_TOOL_DESCRIPTION,
+                    handler=handler,
+                )
+                get_func = getattr(manager, "get_func", None)
+                registered = get_func(GRIMOIRE_TOOL_NAME) if callable(get_func) else None
+                if registered is not None:
+                    try:
+                        object.__setattr__(
+                            registered, "handler_module_path", type(self).__module__
+                        )
+                    except Exception:
+                        pass
+            return
+
+        remove_func = getattr(manager, "remove_func", None)
+        if callable(remove_func):
+            remove_func(GRIMOIRE_TOOL_NAME)
 
     def _refresh_llm_tool_schema(self) -> None:
-        """按当前插件配置改写 NAI_Generate_Image 的参数 schema。
+        """按当前插件配置改写 NAI_Generate_Image 的参数 schema，并同步法典工具挂载状态。
 
         注册时由 docstring 生成的 schema 是静态的，插件实例化（含配置热重载）
         后按设置同步：「开启画风参数」关闭时隐藏 style 字段，生图自动使用设置
@@ -8064,7 +8133,10 @@ class NAIGenerateImagePlugin(Star):
         """
         try:
             manager = self.context.get_llm_tool_manager()
-            tool = manager.get_func("NAI_Generate_Image") if manager else None
+            if manager is None:
+                return
+            self._sync_grimoire_llm_tool(manager)
+            tool = manager.get_func("NAI_Generate_Image")
             if tool is None:
                 return
             params = dict(getattr(tool, "parameters", None) or {})
@@ -8178,30 +8250,11 @@ class NAIGenerateImagePlugin(Star):
             params["type"] = "object"
             tool.parameters = params
 
-            # 法典检索工具：未启用时把描述标成不可用（不改动 AstrBot 的全局
-            # 停用列表，避免污染用户手动配置的工具开关），并在 handler 内直接拒绝。
-            grimoire_tool = manager.get_func("NAI_Search_Grimoire") if manager else None
-            if grimoire_tool is not None:
-                original_desc = getattr(grimoire_tool, "_nai_original_desc", None)
-                if original_desc is None:
-                    original_desc = str(getattr(grimoire_tool, "description", "") or "")
-                    object.__setattr__(
-                        grimoire_tool, "_nai_original_desc", original_desc
-                    )
-                if self._grimoire_enabled():
-                    object.__setattr__(grimoire_tool, "description", original_desc)
-                else:
-                    object.__setattr__(
-                        grimoire_tool,
-                        "description",
-                        "（内置法典词库未启用，本工具不可用，请勿调用。）",
-                    )
-
             logger.debug(
                 f"{LOG_TAG} [tool] NAI_Generate_Image schema 已按配置刷新 | "
                 f"style字段={'显示' if self.enable_tool_style else '隐藏'} "
                 f"角色块={'显示' if self._character_blocks_enabled() else '隐藏'} "
-                f"法典工具={'启用' if self._grimoire_enabled() else '停用'} "
+                f"法典工具={'已挂载' if (self._grimoire_enabled() and getattr(self, 'enable_llm_tool', True)) else '未挂载'} "
                 f"尺寸格式={'分辨率' if self.call_mode == 'openai' else '分档'}"
             )
         except Exception as exc:
@@ -8854,7 +8907,6 @@ class NAIGenerateImagePlugin(Star):
         )
         yield event.plain_result("\n".join(lines))
 
-    @filter.llm_tool(name="NAI_Search_Grimoire")
     async def NAI_Search_Grimoire(
         self,
         event: AstrMessageEvent,
